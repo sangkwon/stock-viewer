@@ -95,10 +95,15 @@ class handler(BaseHTTPRequestHandler):
         ?t= 등 임의 쿼리는 무시한다 (호출 측 캐시 우회용).
         """
         import datetime as dt
-        with contextlib.redirect_stdout(io.StringIO()):  # pykrx import/로그인 로그 숨김
+        noise = io.StringIO()
+        with contextlib.redirect_stdout(noise):  # pykrx import/로그인 로그를 응답에서 분리
             import stock_viewer as sv
             data = sv.get_all(parts=("kr", "us"), investors=False,
                               stock_investors=False, macro_long=False)
+        # 삼킨 stdout 을 stderr 로 흘려 런타임 로그에는 남긴다. 그냥 버리면 조회 실패 원인을
+        # 진단할 수 없다(실측: stdout 으로 쓴 [krx-index] 폴백 로그가 통째로 사라졌다).
+        if noise.getvalue().strip():
+            print(noise.getvalue().rstrip(), file=sys.stderr, flush=True)
         now = dt.datetime.now(sv.KST)
         hhmm = now.strftime("%H:%M")
         out = [

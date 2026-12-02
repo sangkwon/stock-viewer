@@ -13,6 +13,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
@@ -263,8 +264,10 @@ def _krx_index_prev_close(market):
             return fetch_http()
         except Exception as e:
             # 조용히 폴백하면 1번 경로가 죽은 걸 알 수 없다. 로그로 남긴다.
+            # stderr 로 보낸다. 호출하는 쪽(api/index.py _plain)이 stdout 을 삼키므로
+            # stdout 에 쓰면 런타임 로그에 남지 않는다.
             print(f"[krx-index] {ticker} http 경로 실패 → pykrx 폴백: "
-                  f"{type(e).__name__}: {str(e)[:300]}", flush=True)
+                  f"{type(e).__name__}: {str(e)[:300]}", file=sys.stderr, flush=True)
             if not HAS_KRX_LOGIN:
                 raise
             return fetch_pykrx()
