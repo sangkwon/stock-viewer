@@ -110,6 +110,16 @@ INDEX_KRX_TICKER = {"KOSPI": "1001", "KOSDAQ": "2001"}
 # KRX 정보데이터시스템이 웹 화면에서 쓰는 공개 JSON 엔드포인트. 로그인이 필요 없다.
 # pykrx 도 결국 이걸 호출하지만, pykrx 를 import 하면 pandas·matplotlib 이 함께 올라와
 # 콜드 스타트가 15초 이상으로 늘어난다(실측: WebFetch 가 먼저 타임아웃). 그래서 직접 호출한다.
+# `from pykrx import stock` 은 pykrx/__init__ 가 bond·etx·future·market·naver 를 전부
+# 끌어올리고 그 과정에서 matplotlib 이 함께 올라온다(실측 2026-12-02). 람다의 /tmp 는
+# 컨테이너마다 비어 있어 콜드 스타트마다 폰트 캐시가 재생성되고 응답이 20초를 넘긴다.
+# 지수 OHLCV 함수만 하위 모듈에서 직접 가져와 그 비용을 피한다. 얕은 쪽부터 시도한다.
+PYKRX_INDEX_CANDIDATES = (
+    ("pykrx.website.krx.index.wrap", ("get_index_ohlcv_by_date", "get_index_ohlcv")),
+    ("pykrx.website.krx.market.wrap", ("get_index_ohlcv_by_date", "get_index_ohlcv")),
+    ("pykrx.stock.stock_api", ("get_index_ohlcv", "get_index_ohlcv_by_date")),
+)
+
 KRX_JSON_URL = "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd"
 KRX_JSON_HEADERS = {
     "User-Agent": "Mozilla/5.0",
@@ -153,6 +163,26 @@ def _daily_tail(symbol):
         (i1, v1), (i0, v0) = items[-1], items[-2]
         return ((float(v1), i1.date().isoformat()), (float(v0), i0.date().isoformat()), i1.tzinfo)
     return cached(("daily", symbol), PREV_CACHE_SECONDS, fetch)
+
+
+def _pykrx_index_fn():
+    """(지수 OHLCV 함수, 가져온 모듈명). 얕은 모듈부터 찾고, 전부 실패하면 전체 import."""
+    import importlib
+    for mod, names in PYKRX_INDEX_CANDIDATES:
+        try:
+            m = importlib.import_module(mod)
+        except Exception:
+            continue
+        for n in names:
+            fn = getattr(m, n, None)
+            if callable(fn):
+                return fn, f"{mod}.{n}"
+    from pykrx import stock  # 최후 수단: 패키지 전체 (matplotlib 동반)
+    for n in ("get_index_ohlcv", "get_index_ohlcv_by_date"):
+        fn = getattr(stock, n, None)
+        if callable(fn):
+            return fn, f"pykrx.stock.{n}"
+    raise AttributeError("pykrx 에 지수 OHLCV 함수가 없음")
 
 
 def _prev_close(symbol, price, fallback):
@@ -248,19 +278,13 @@ def _krx_index_prev_close(market):
         return pick(series)
 
     def fetch_pykrx():
-        """fetch_http 가 실패할 때만. pandas·matplotlib 을 끌고 오므로 느리다."""
+        """fetch_http 가 실패할 때만. KRX 로그인·OTP·CSV 를 pykrx 가 처리한다."""
         had_mpl = "matplotlib" in sys.modules
-        from pykrx import stock
-        if not had_mpl and "matplotlib" in sys.modules:
-            # matplotlib 이 pykrx import 와 함께 들어왔다. 어느 pykrx 모듈이 범인인지
-            # 좁히려면 그 시점에 올라온 pykrx 모듈 목록이 필요하다. 한 번만 남긴다.
-            print("[krx-index] matplotlib 이 pykrx import 로 유입됨; pykrx modules="
-                  + ",".join(sorted(m for m in sys.modules if m.startswith("pykrx"))),
+        fn, origin = _pykrx_index_fn()
+        if not had_mpl:  # 얕은 import 가 통했는지 확인용. 통하면 matplotlib 이 안 올라온다.
+            print(f"[krx-index] pykrx 지수 함수={origin}, "
+                  f"matplotlib={'유입' if 'matplotlib' in sys.modules else '없음'}",
                   file=sys.stderr, flush=True)
-        fn = next((getattr(stock, n) for n in ("get_index_ohlcv", "get_index_ohlcv_by_date")
-                   if hasattr(stock, n)), None)
-        if fn is None:
-            raise AttributeError("pykrx 에 지수 OHLCV 함수가 없음")
         now = dt.datetime.now(KST)
         df = fn((now - dt.timedelta(days=20)).strftime("%Y%m%d"), now.strftime("%Y%m%d"), ticker)
         col = (df["종가"] if "종가" in df.columns else df.iloc[:, 3]).dropna()
