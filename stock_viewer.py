@@ -249,7 +249,14 @@ def _krx_index_prev_close(market):
 
     def fetch_pykrx():
         """fetch_http 가 실패할 때만. pandas·matplotlib 을 끌고 오므로 느리다."""
+        had_mpl = "matplotlib" in sys.modules
         from pykrx import stock
+        if not had_mpl and "matplotlib" in sys.modules:
+            # matplotlib 이 pykrx import 와 함께 들어왔다. 어느 pykrx 모듈이 범인인지
+            # 좁히려면 그 시점에 올라온 pykrx 모듈 목록이 필요하다. 한 번만 남긴다.
+            print("[krx-index] matplotlib 이 pykrx import 로 유입됨; pykrx modules="
+                  + ",".join(sorted(m for m in sys.modules if m.startswith("pykrx"))),
+                  file=sys.stderr, flush=True)
         fn = next((getattr(stock, n) for n in ("get_index_ohlcv", "get_index_ohlcv_by_date")
                    if hasattr(stock, n)), None)
         if fn is None:
