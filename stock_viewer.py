@@ -24,7 +24,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 # MPLCONFIGDIR 가 없으면 matplotlib 이 import 될 때마다 폰트 캐시를 다시 만든다("generated new fontManager").
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
 
-import requests
 import yfinance as yf
 
 try:  # 없으면 매 호출마다 TzCache/CookieCache 생성 실패 로그와 함께 재조회가 일어난다
@@ -107,24 +106,6 @@ PREV_CACHE_SECONDS = 1800  # 전일 종가는 세션 중에 바뀌지 않는다
 INDEX_PREV_CACHE_SECONDS = 21600  # KRX 지수 전일 종가: 하루에 한 번만 바뀐다
 # 야후 지수 일봉에 직전 세션이 누락돼서 전일 종가를 KRX 에서 받는다 (아래 _krx_index_prev_close).
 INDEX_KRX_TICKER = {"KOSPI": "1001", "KOSDAQ": "2001"}
-# KRX 정보데이터시스템이 웹 화면에서 쓰는 공개 JSON 엔드포인트. 로그인이 필요 없다.
-# pykrx 도 결국 이걸 호출하지만, pykrx 를 import 하면 pandas·matplotlib 이 함께 올라와
-# 콜드 스타트가 15초 이상으로 늘어난다(실측: WebFetch 가 먼저 타임아웃). 그래서 직접 호출한다.
-# `from pykrx import stock` 은 pykrx/__init__ 가 bond·etx·future·market·naver 를 전부
-# 끌어올리고 그 과정에서 matplotlib 이 함께 올라온다(실측 2026-12-02). 람다의 /tmp 는
-# 컨테이너마다 비어 있어 콜드 스타트마다 폰트 캐시가 재생성되고 응답이 20초를 넘긴다.
-# 지수 OHLCV 함수만 하위 모듈에서 직접 가져와 그 비용을 피한다. 얕은 쪽부터 시도한다.
-PYKRX_INDEX_CANDIDATES = (
-    ("pykrx.website.krx.index.wrap", ("get_index_ohlcv_by_date", "get_index_ohlcv")),
-    ("pykrx.website.krx.market.wrap", ("get_index_ohlcv_by_date", "get_index_ohlcv")),
-    ("pykrx.stock.stock_api", ("get_index_ohlcv", "get_index_ohlcv_by_date")),
-)
-
-KRX_JSON_URL = "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd"
-KRX_JSON_HEADERS = {
-    "User-Agent": "Mozilla/5.0",
-    "Referer": "https://data.krx.co.kr/contents/MDC/MDI/mdiLoader/index.cmd",
-}
 _yf_cache = {}
 
 
@@ -165,26 +146,6 @@ def _daily_tail(symbol):
     return cached(("daily", symbol), PREV_CACHE_SECONDS, fetch)
 
 
-def _pykrx_index_fn():
-    """(지수 OHLCV 함수, 가져온 모듈명). 얕은 모듈부터 찾고, 전부 실패하면 전체 import."""
-    import importlib
-    for mod, names in PYKRX_INDEX_CANDIDATES:
-        try:
-            m = importlib.import_module(mod)
-        except Exception:
-            continue
-        for n in names:
-            fn = getattr(m, n, None)
-            if callable(fn):
-                return fn, f"{mod}.{n}"
-    from pykrx import stock  # 최후 수단: 패키지 전체 (matplotlib 동반)
-    for n in ("get_index_ohlcv", "get_index_ohlcv_by_date"):
-        fn = getattr(stock, n, None)
-        if callable(fn):
-            return fn, f"pykrx.stock.{n}"
-    raise AttributeError("pykrx 에 지수 OHLCV 함수가 없음")
-
-
 def _prev_close(symbol, price, fallback):
     """(전일 종가, 그 거래일 날짜).
 
@@ -216,97 +177,43 @@ def _krx_index_prev_close(market):
 
     야후는 국내 '지수'의 일봉에 직전 세션을 아예 붙이지 않는 경우가 있다. 실측(2026-11-27
     09:36, 장중) 지수 일봉의 마지막 봉이 11/25 여서 11/26 종가(KOSPI 4,711.21)를 어디서도
-    꺼낼 수 없었고, 등락률이 +0.19%(11/25 기준)로 나왔다. 실제는 +0.19% 가 아니라 11/26
-    기준이어야 한다. 같은 시각 '종목' 일봉에는 11/26 이 정상으로 있었다 — 지수에 국한된 결손이다.
+    꺼낼 수 없었다. 같은 시각 '종목' 일봉에는 11/26 이 정상으로 있었다 — 지수에 국한된
+    결손이다. 그래서 지수만 KRX 를 쓴다.
 
-    KRX 일별 시세는 끝난 세션만 담으므로 판별이 단순하다. 마지막 날짜가 거래소 기준 오늘이면
-    (장 마감 후 게시됨) 그 직전이 전일 종가고, 아니면 마지막 날짜가 곧 전일 종가다.
+    KRX 는 익명 호출을 거부하고 지수 시세추이(MDCSTAT00301)는 OTP 2단계 CSV 전용이다.
+    로그인·OTP·CSV 네 단계를 pykrx 가 이미 처리하므로 그대로 맡긴다. 직접 호출을 시도했다가
+    접은 기록은 docs/krx-prev-close.md 에 있다 — 다시 시도하기 전에 읽기를 권한다.
+
+    비용: pykrx import 가 matplotlib 을 끌고 와 콜드 스타트가 길다(20초 내외). 6시간
+    캐시로 웜 상태에서는 비용이 없고, 느린 것은 콜드 스타트 첫 호출뿐이다.
     """
     ticker = INDEX_KRX_TICKER.get(market)
-    if not ticker:
+    if not ticker or not HAS_KRX_LOGIN:
         return None
 
-    def pick(series):
-        """[(날짜, 종가)] 오름차순에서 전일 종가를 고른다.
-
-        KRX 일별 시세는 끝난 세션만 담는다. 마지막 날짜가 거래소 기준 오늘이면(장 마감 후
-        게시됨) 그 직전이 전일 종가고, 아니면 마지막 날짜가 곧 전일 종가다.
-        """
-        if len(series) < 2:
-            raise ValueError("KRX 지수 일별 시세가 2개 미만")
-        if series[-1][0] == dt.datetime.now(KST).date().isoformat():
-            return series[-2][1], series[-2][0]
-        return series[-1][1], series[-1][0]
-
-    def fetch_http():
-        """KRX 공개 JSON. requests 만 쓰므로 콜드 스타트에 거의 영향이 없다.
-
-        POST 전에 로더 페이지를 GET 해 세션 쿠키를 받아야 한다. 쿠키 없이 POST 하면 KRX 가
-        JSON 대신 HTML 을 돌려줘 파싱이 깨진다(pykrx 도 같은 순서로 호출한다).
-        """
-        now = dt.datetime.now(KST)
-        sess = requests.Session()
-        sess.headers.update(KRX_JSON_HEADERS)
-        sess.get(KRX_JSON_HEADERS["Referer"], timeout=8)  # 세션 쿠키 확보
-        r = sess.post(KRX_JSON_URL, timeout=8, data={
-            "bld": "dbms/MDC/STAT/standard/MDCSTAT00301",
-            "tboxindIdx_finder_equidx0_0": "",
-            "indIdx": ticker[0],       # 1=코스피 계열, 2=코스닥 계열
-            "indIdx2": ticker[1:],     # 001=대표지수
-            "codeNmindIdx_finder_equidx0_0": "",
-            "param1indIdx_finder_equidx0_0": "",
-            "strtDd": (now - dt.timedelta(days=20)).strftime("%Y%m%d"),
-            "endDd": now.strftime("%Y%m%d"),
-            "share": "2",
-            "money": "3",
-            "csvxls_isNo": "false",
-        })
-        r.raise_for_status()
-        try:
-            body = r.json()
-        except ValueError:
-            raise ValueError(f"JSON 이 아닌 응답 (content-type={r.headers.get('content-type')}, "
-                             f"앞 120자={r.text[:120]!r})")
-        rows = body.get("output") or body.get("OutBlock_1") or []
-        series = []
-        for row in rows:
-            day, close = row.get("TRD_DD", ""), row.get("CLSPRC_IDX", "")
-            if not day or not close:
-                continue
-            series.append((day.replace("/", "-"), float(close.replace(",", ""))))
-        series.sort()  # KRX 는 최신순으로 주므로 오름차순으로 정렬
-        return pick(series)
-
-    def fetch_pykrx():
-        """fetch_http 가 실패할 때만. KRX 로그인·OTP·CSV 를 pykrx 가 처리한다."""
-        had_mpl = "matplotlib" in sys.modules
-        fn, origin = _pykrx_index_fn()
-        if not had_mpl:  # 얕은 import 가 통했는지 확인용. 통하면 matplotlib 이 안 올라온다.
-            print(f"[krx-index] pykrx 지수 함수={origin}, "
-                  f"matplotlib={'유입' if 'matplotlib' in sys.modules else '없음'}",
-                  file=sys.stderr, flush=True)
+    def fetch():
+        from pykrx import stock  # 지연 import: 여기서만 필요하고 import 비용이 크다
+        fn = next((getattr(stock, n) for n in ("get_index_ohlcv", "get_index_ohlcv_by_date")
+                   if hasattr(stock, n)), None)
+        if fn is None:
+            raise AttributeError("pykrx 에 지수 OHLCV 함수가 없음")
         now = dt.datetime.now(KST)
         df = fn((now - dt.timedelta(days=20)).strftime("%Y%m%d"), now.strftime("%Y%m%d"), ticker)
         col = (df["종가"] if "종가" in df.columns else df.iloc[:, 3]).dropna()
-        return pick([(i.date().isoformat(), float(v)) for i, v in col.items()])
-
-    def fetch():
-        try:
-            return fetch_http()
-        except Exception as e:
-            # 조용히 폴백하면 1번 경로가 죽은 걸 알 수 없다. 로그로 남긴다.
-            # stderr 로 보낸다. 호출하는 쪽(api/index.py _plain)이 stdout 을 삼키므로
-            # stdout 에 쓰면 런타임 로그에 남지 않는다.
-            print(f"[krx-index] {ticker} http 경로 실패 → pykrx 폴백: "
-                  f"{type(e).__name__}: {str(e)[:300]}", file=sys.stderr, flush=True)
-            if not HAS_KRX_LOGIN:
-                raise
-            return fetch_pykrx()
+        series = [(i.date().isoformat(), float(v)) for i, v in col.items()]
+        if len(series) < 2:
+            raise ValueError("KRX 지수 일별 시세가 2개 미만")
+        # KRX 일별 시세는 끝난 세션만 담는다. 마지막 날짜가 거래소 기준 오늘이면(장 마감 후
+        # 게시됨) 그 직전이 전일 종가고, 아니면 마지막 날짜가 곧 전일 종가다.
+        i = -2 if series[-1][0] == dt.datetime.now(KST).date().isoformat() else -1
+        return series[i][1], series[i][0]
 
     try:
         return cached(("krxidx", ticker), INDEX_PREV_CACHE_SECONDS, fetch)
-    except Exception:
-        return None  # 야후 값으로 폴백
+    except Exception as e:
+        print(f"[krx-index] {ticker} 조회 실패 → 야후 전일 종가로 폴백: "
+              f"{type(e).__name__}: {str(e)[:200]}", file=sys.stderr, flush=True)
+        return None
 
 
 def get_price(symbol):
