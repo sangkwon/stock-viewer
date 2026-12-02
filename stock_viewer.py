@@ -208,9 +208,16 @@ def _krx_index_prev_close(market):
         return series[-1][1], series[-1][0]
 
     def fetch_http():
-        """KRX 공개 JSON. requests 만 쓰므로 콜드 스타트에 거의 영향이 없다."""
+        """KRX 공개 JSON. requests 만 쓰므로 콜드 스타트에 거의 영향이 없다.
+
+        POST 전에 로더 페이지를 GET 해 세션 쿠키를 받아야 한다. 쿠키 없이 POST 하면 KRX 가
+        JSON 대신 HTML 을 돌려줘 파싱이 깨진다(pykrx 도 같은 순서로 호출한다).
+        """
         now = dt.datetime.now(KST)
-        r = requests.post(KRX_JSON_URL, headers=KRX_JSON_HEADERS, timeout=8, data={
+        sess = requests.Session()
+        sess.headers.update(KRX_JSON_HEADERS)
+        sess.get(KRX_JSON_HEADERS["Referer"], timeout=8)  # 세션 쿠키 확보
+        r = sess.post(KRX_JSON_URL, timeout=8, data={
             "bld": "dbms/MDC/STAT/standard/MDCSTAT00301",
             "tboxindIdx_finder_equidx0_0": "",
             "indIdx": ticker[0],       # 1=코스피 계열, 2=코스닥 계열
@@ -224,7 +231,12 @@ def _krx_index_prev_close(market):
             "csvxls_isNo": "false",
         })
         r.raise_for_status()
-        rows = r.json().get("output") or []
+        try:
+            body = r.json()
+        except ValueError:
+            raise ValueError(f"JSON 이 아닌 응답 (content-type={r.headers.get('content-type')}, "
+                             f"앞 120자={r.text[:120]!r})")
+        rows = body.get("output") or body.get("OutBlock_1") or []
         series = []
         for row in rows:
             day, close = row.get("TRD_DD", ""), row.get("CLSPRC_IDX", "")
@@ -249,7 +261,10 @@ def _krx_index_prev_close(market):
     def fetch():
         try:
             return fetch_http()
-        except Exception:
+        except Exception as e:
+            # 조용히 폴백하면 1번 경로가 죽은 걸 알 수 없다. 로그로 남긴다.
+            print(f"[krx-index] {ticker} http 경로 실패 → pykrx 폴백: "
+                  f"{type(e).__name__}: {str(e)[:300]}", flush=True)
             if not HAS_KRX_LOGIN:
                 raise
             return fetch_pykrx()
