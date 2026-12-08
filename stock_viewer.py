@@ -172,7 +172,36 @@ def _prev_close(symbol, price, fallback):
     return last_v, last_d      # (b) 현재가의 세션이 일봉에 없음 → 마지막 봉이 전일 종가
 
 
-def _krx_index_prev_close(market):
+def _krx_pick_prev(series, price, now):
+    """KRX 일별 종가 [(날짜, 종가), ...] 에서 현재가 기준 전일 종가 (값, 날짜) 를 고른다.
+
+    KRX 일별 시세는 끝난 세션만 담는다. 그러니 마지막 날짜가 '현재가의 세션'이면 그 직전이
+    전일이고, 현재가의 세션이 아직 게시 전이면 마지막 날짜가 곧 전일이다.
+
+    예전에는 '마지막 날짜가 오늘이면 직전, 아니면 마지막'으로만 판별했다. 이는 장 시작 전에
+    틀린다 — 실측(2026-12-09 04:27 KST) 현재가는 12/8 종가 5,328.41 인데 KRX 마지막 날짜도
+    12/8 이라(오늘=12/9 아님) 12/8 을 전일로 골라 등락이 +0.00 이 됐다(정답 12/7 5,223.94,
+    +2.00%). 주말·휴일 내내도 같은 증상이 난다.
+
+    판별 순서:
+    1. 마지막 날짜가 오늘 → 오늘 세션이 끝나 게시됨 → 직전이 전일
+    2. 평일 정규장(09:00~15:30) 중 → 현재가는 오늘 세션, 아직 미게시 → 마지막이 전일
+    3. 그 밖(장 시작 전·마감 후 게시 전·주말·휴일) → 현재가는 끝난 세션의 종가다.
+       마지막 종가와 같으면 그 세션이 게시된 것 → 직전이 전일, 다르면 아직 미게시 → 마지막
+       (장중에 가격 비교를 쓰지 않는 이유: 보합 장에서 우연히 같아지면 하루 밀린다)
+    """
+    last_d, last_v = series[-1]
+    today = now.date().isoformat()
+    if last_d == today:
+        i = -2
+    elif now.weekday() < 5 and dt.time(9, 0) <= now.time() < dt.time(15, 30):
+        i = -1
+    else:
+        i = -2 if abs(price - last_v) <= abs(last_v) * 0.0005 else -1
+    return series[i][1], series[i][0]
+
+
+def _krx_index_prev_close(market, price):
     """(전일 종가, 거래일) — KRX 지수 일별 종가. 실패하면 None 을 돌려 야후 값을 쓰게 한다.
 
     야후는 국내 '지수'의 일봉에 직전 세션을 아예 붙이지 않는 경우가 있다. 실측(2026-11-27
@@ -203,13 +232,11 @@ def _krx_index_prev_close(market):
         series = [(i.date().isoformat(), float(v)) for i, v in col.items()]
         if len(series) < 2:
             raise ValueError("KRX 지수 일별 시세가 2개 미만")
-        # KRX 일별 시세는 끝난 세션만 담는다. 마지막 날짜가 거래소 기준 오늘이면(장 마감 후
-        # 게시됨) 그 직전이 전일 종가고, 아니면 마지막 날짜가 곧 전일 종가다.
-        i = -2 if series[-1][0] == dt.datetime.now(KST).date().isoformat() else -1
-        return series[i][1], series[i][0]
+        return series  # 판별 결과가 아니라 원 시세를 캐시한다: 판별은 호출 시각·현재가에 달렸다
 
     try:
-        return cached(("krxidx", ticker), INDEX_PREV_CACHE_SECONDS, fetch)
+        series = cached(("krxidx", ticker), INDEX_PREV_CACHE_SECONDS, fetch)
+        return _krx_pick_prev(series, price, dt.datetime.now(KST))
     except Exception as e:
         print(f"[krx-index] {ticker} 조회 실패 → 야후 전일 종가로 폴백: "
               f"{type(e).__name__}: {str(e)[:200]}", file=sys.stderr, flush=True)
@@ -327,7 +354,7 @@ def get_market(item, investors=True):
     out = {"name": name, "url": yahoo_url(symbol)}
     try:
         price, prev, prev_date = get_price(symbol)
-        krx = _krx_index_prev_close(market)  # 야후 지수 일봉은 직전 세션이 빠지므로 KRX 우선
+        krx = _krx_index_prev_close(market, price)  # 야후 지수 일봉은 직전 세션이 빠지므로 KRX 우선
         if krx:
             prev, prev_date = krx
         out.update(price=price, prev_close=prev, prev_date=prev_date,
